@@ -1,4 +1,4 @@
-"""Runs the plugin in VapourSynth: finds and removes a scratch, same result with every instruction set and field flag.
+"""Runs the plugin in VapourSynth: finds and removes a scratch, same result with every instruction set and field flag, 8 to 16 bit.
 
 usage: test_descratch.py [PLUGIN_FILE]   (without a file the installed, autoloaded plugin is used)
 """
@@ -42,4 +42,21 @@ for field in (1, 2):
     out = core.descratch.DeScratch(core.std.SetFieldBased(clip, field), blurlen=30, **args)
     assert planes(out) == expected, f'_FieldBased={field} differs'
     assert out.get_frame(0).props['_FieldBased'] == field, 'the field flag got lost'
+
+for bits in (9, 10, 12, 14, 16):
+    for ssw, ssh in ((1, 1), (1, 0), (0, 0)):
+        fmt = core.query_video_format(vs.YUV, vs.INTEGER, bits, ssw, ssh)
+        deep, deep_base = core.resize.Point(clip, format=fmt), core.resize.Point(base, format=fmt)
+        expected = planes(core.descratch.DeScratch(deep, opt=0, **args))
+        assert planes(deep)[0] != expected[0] == planes(deep_base)[0], f'{fmt.name}: the luma scratches were not removed'
+        for opt in tested:
+            assert planes(core.descratch.DeScratch(deep, opt=opt, **args)) == expected, f'{fmt.name}: opt={opt} differs from C'
+
+for fmt in (vs.YUV444PS, vs.RGB24, vs.GRAY8, vs.YUV410P8):
+    try:
+        core.descratch.DeScratch(core.std.BlankClip(format=fmt))
+    except vs.Error as e:
+        assert 'Video must be' in str(e), e
+    else:
+        raise AssertionError(f'format {int(fmt)} was accepted')
 print('ok, opt', tested)

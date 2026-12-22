@@ -5,8 +5,12 @@ namespace {
 struct V {
     typedef uint8x16_t type;
     static constexpr int size = 16;
+    static uint16x8_t words(type a) { return vreinterpretq_u16_u8(a); }
+    static type bytes(uint16x8_t a) { return vreinterpretq_u8_u16(a); }
     static type load(const uint8_t *p) { return vld1q_u8(p); }
     static void store(uint8_t *p, type a) { vst1q_u8(p, a); }
+    static type load(const uint16_t *p) { return bytes(vld1q_u16(p)); }
+    static void store(uint16_t *p, type a) { vst1q_u16(p, words(a)); }
     static type zero() { return vdupq_n_u8(0); }
     static type set1(int a) { return vdupq_n_u8(static_cast<uint8_t>(a)); }
     static type subs(type a, type b) { return vqsubq_u8(a, b); }
@@ -32,6 +36,25 @@ struct V {
         uint16x8_t h1 = vaddq_u16(vaddl_high_u8(c, d), vaddl_high_u8(e, f));
         return less ? vcombine_u8(vmovn_u16(vcltq_u16(l0, l1)), vmovn_u16(vcltq_u16(h0, h1)))
                     : vcombine_u8(vmovn_u16(vcgtq_u16(l0, l1)), vmovn_u16(vcgtq_u16(h0, h1)));
+    }
+
+    static type set1_16(int a) { return bytes(vdupq_n_u16(static_cast<uint16_t>(a))); }
+    static type subs16(type a, type b) { return bytes(vqsubq_u16(words(a), words(b))); }
+    static type min16(type a, type b) { return bytes(vminq_u16(words(a), words(b))); }
+    static type eq16(type a, type b) { return bytes(vceqq_u16(words(a), words(b))); }
+    static type pack_mask(type a, type b) { return vuzp1q_u8(a, b); }
+    static type widen_lo(type m) { return vzip1q_u8(m, m); }
+    static type widen_hi(type m) { return vzip2q_u8(m, m); }
+
+    template<bool less>
+    static type sharp16(type a8, type b8, type c8, type d8, type e8, type f8) {
+        uint16x8_t a = words(a8), b = words(b8), c = words(c8), d = words(d8), e = words(e8), f = words(f8);
+        uint32x4_t l0 = vshlq_n_u32(vaddl_u16(vget_low_u16(a), vget_low_u16(b)), 1);
+        uint32x4_t h0 = vshlq_n_u32(vaddl_high_u16(a, b), 1);
+        uint32x4_t l1 = vaddq_u32(vaddl_u16(vget_low_u16(c), vget_low_u16(d)), vaddl_u16(vget_low_u16(e), vget_low_u16(f)));
+        uint32x4_t h1 = vaddq_u32(vaddl_high_u16(c, d), vaddl_high_u16(e, f));
+        return bytes(less ? vcombine_u16(vmovn_u32(vcltq_u32(l0, l1)), vmovn_u32(vcltq_u32(h0, h1)))
+                          : vcombine_u16(vmovn_u32(vcgtq_u32(l0, l1)), vmovn_u32(vcgtq_u32(h0, h1))));
     }
 };
 

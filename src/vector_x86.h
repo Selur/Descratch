@@ -44,6 +44,18 @@ struct V {
     static type add16(type a, type b) { return _mm512_add_epi16(a, b); }
     static type gt16(type a, type b) { return _mm512_movm_epi16(_mm512_cmpgt_epi16_mask(a, b)); }
     static type pack16(type a, type b) { return _mm512_packs_epi16(a, b); }
+    static type set1_16(int a) { return _mm512_set1_epi16(static_cast<short>(a)); }
+    static type subs16(type a, type b) { return _mm512_subs_epu16(a, b); }
+    static type min16(type a, type b) { return _mm512_min_epu16(a, b); }
+    static type eq16(type a, type b) { return _mm512_movm_epi16(_mm512_cmpeq_epi16_mask(a, b)); }
+    static type lo32(type a) { return _mm512_unpacklo_epi16(a, zero()); }
+    static type hi32(type a) { return _mm512_unpackhi_epi16(a, zero()); }
+    static type add32(type a, type b) { return _mm512_add_epi32(a, b); }
+    static type pack32(type a, type b) { return _mm512_packs_epi32(a, b); }
+    static type gt32(type a, type b) { return _mm512_maskz_set1_epi32(_mm512_cmpgt_epi32_mask(a, b), -1); }
+    static type pack_mask(type a, type b) { return _mm512_permutexvar_epi64(_mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7), pack16(a, b)); }
+    static type widen_lo(type m) { return _mm512_cvtepi8_epi16(_mm512_castsi512_si256(m)); }
+    static type widen_hi(type m) { return _mm512_cvtepi8_epi16(_mm512_extracti64x4_epi64(m, 1)); }
 
 #elif defined(DESCRATCH_AVX2)
 
@@ -71,6 +83,18 @@ struct V {
     static type add16(type a, type b) { return _mm256_add_epi16(a, b); }
     static type gt16(type a, type b) { return _mm256_cmpgt_epi16(a, b); }
     static type pack16(type a, type b) { return _mm256_packs_epi16(a, b); }
+    static type set1_16(int a) { return _mm256_set1_epi16(static_cast<short>(a)); }
+    static type subs16(type a, type b) { return _mm256_subs_epu16(a, b); }
+    static type min16(type a, type b) { return _mm256_min_epu16(a, b); }
+    static type eq16(type a, type b) { return _mm256_cmpeq_epi16(a, b); }
+    static type lo32(type a) { return _mm256_unpacklo_epi16(a, zero()); }
+    static type hi32(type a) { return _mm256_unpackhi_epi16(a, zero()); }
+    static type add32(type a, type b) { return _mm256_add_epi32(a, b); }
+    static type pack32(type a, type b) { return _mm256_packs_epi32(a, b); }
+    static type gt32(type a, type b) { return _mm256_cmpgt_epi32(a, b); }
+    static type pack_mask(type a, type b) { return _mm256_permute4x64_epi64(pack16(a, b), 0xD8); }
+    static type widen_lo(type m) { return _mm256_cvtepi8_epi16(_mm256_castsi256_si128(m)); }
+    static type widen_hi(type m) { return _mm256_cvtepi8_epi16(_mm256_extracti128_si256(m, 1)); }
 
 #else
 
@@ -98,6 +122,18 @@ struct V {
     static type add16(type a, type b) { return _mm_add_epi16(a, b); }
     static type gt16(type a, type b) { return _mm_cmpgt_epi16(a, b); }
     static type pack16(type a, type b) { return _mm_packs_epi16(a, b); }
+    static type set1_16(int a) { return _mm_set1_epi16(static_cast<short>(a)); }
+    static type subs16(type a, type b) { return _mm_subs_epu16(a, b); }
+    static type min16(type a, type b) { return _mm_sub_epi16(a, _mm_subs_epu16(a, b)); }
+    static type eq16(type a, type b) { return _mm_cmpeq_epi16(a, b); }
+    static type lo32(type a) { return _mm_unpacklo_epi16(a, zero()); }
+    static type hi32(type a) { return _mm_unpackhi_epi16(a, zero()); }
+    static type add32(type a, type b) { return _mm_add_epi32(a, b); }
+    static type pack32(type a, type b) { return _mm_packs_epi32(a, b); }
+    static type gt32(type a, type b) { return _mm_cmpgt_epi32(a, b); }
+    static type pack_mask(type a, type b) { return pack16(a, b); }
+    static type widen_lo(type m) { return _mm_unpacklo_epi8(m, m); }
+    static type widen_hi(type m) { return _mm_unpackhi_epi8(m, m); }
 
 #endif
 
@@ -110,6 +146,15 @@ struct V {
         l0 = add16(l0, l0);
         h0 = add16(h0, h0);
         return less ? pack16(gt16(l1, l0), gt16(h1, h0)) : pack16(gt16(l0, l1), gt16(h0, h1));
+    }
+    template<bool less>
+    static type sharp16(type a, type b, type c, type d, type e, type f) {
+        type l0 = add32(lo32(a), lo32(b)), h0 = add32(hi32(a), hi32(b));
+        type l1 = add32(add32(lo32(c), lo32(d)), add32(lo32(e), lo32(f)));
+        type h1 = add32(add32(hi32(c), hi32(d)), add32(hi32(e), hi32(f)));
+        l0 = add32(l0, l0);
+        h0 = add32(h0, h0);
+        return less ? pack32(gt32(l1, l0), gt32(h1, h0)) : pack32(gt32(l0, l1), gt32(h0, h1));
     }
 };
 

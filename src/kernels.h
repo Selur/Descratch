@@ -28,18 +28,25 @@ constexpr BYTE SD_REJECT = 8;
 // The scratch map must be readable this many bytes past its end (one vector of the widest instruction set).
 constexpr int SCRATCHDATA_PADDING = 64;
 
-// The processing stages in the order they run. The scratch map has no gap between its rows.
-struct DeScratchKernels {
-    const char *name;
-    // mindif > 0: dark scratches, mindif < 0: bright ones
+// Stages that read or write pixels. Pointers and pitches are in bytes, row_size in pixels.
+// The scratch map d has one byte per pixel and no gap between its rows.
+struct PixelKernels {
+    // mindif > 0: dark scratches, mindif < 0: bright ones; mindif and asym are on the scale of the pixels
     void (*get_extrems)(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int maxwidth);
     void (*remove_min_extrems)(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int removewidth);
+    void (*mark_scratches)(BYTE *VS_RESTRICT dest_data, ptrdiff_t dest_pitch, int row_size, int height, const BYTE *VS_RESTRICT d, BYTE mask, int value);
+    void (*remove_scratches)(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, BYTE *VS_RESTRICT dest_data, ptrdiff_t dest_pitch,
+        const BYTE *VS_RESTRICT blured_data, ptrdiff_t blured_pitch, int row_size, int height, const BYTE *VS_RESTRICT d,
+        int maxwidth, int keep100, int border, int peak);
+};
+
+// Order of the stages: get_extrems, remove_min_extrems, close_gaps, test_scratches, then mark_scratches or remove_scratches.
+struct DeScratchKernels {
+    const char *name;
+    PixelKernels pixel8;    // 8 bit
+    PixelKernels pixel16;   // 9 to 16 bit in uint16_t
     void (*close_gaps)(BYTE *VS_RESTRICT d, int rows, int height, int maxgap);
     void (*test_scratches)(BYTE *VS_RESTRICT d, int rows, int height, int maxwidth, int minlens, int maxlens, float maxangle);
-    void (*mark_scratches)(BYTE *VS_RESTRICT dest_data, ptrdiff_t dest_pitch, ptrdiff_t row_size, int height, BYTE *VS_RESTRICT scratchdata, BYTE mask, BYTE value);
-    void (*remove_scratches)(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, BYTE *VS_RESTRICT dest_data, ptrdiff_t dest_pitch,
-        const BYTE *VS_RESTRICT blured_data, ptrdiff_t blured_pitch, int row_size, int height, BYTE *VS_RESTRICT d,
-        int maxwidth, int keep100, int border);
 };
 
 // opt: -1 best available, 0 C, 1 SSE2, 2 AVX2, 3 AVX-512, 4 NEON. Returns an error text or nullptr.

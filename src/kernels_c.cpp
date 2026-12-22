@@ -4,8 +4,8 @@
 #include <cassert>
 #include <cstdlib>
 
-template<int maxwidth>
-static void  get_extrems_plane(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym) {
+template<int maxwidth, typename T>
+static void  get_extrems_plane(const T *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym) {
     constexpr int mw0 = (maxwidth + 1) / 2; // 7
     constexpr int mwp1 = mw0 + 1; // 8
     constexpr int mwm1 = mw0 - 1; // 6
@@ -53,8 +53,8 @@ static void  get_extrems_plane(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, i
 }
 
 // removewidth = minwidth - 2;
-template<int removewidth>
-static void  remove_min_extrems_plane(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym) {
+template<int removewidth, typename T>
+static void  remove_min_extrems_plane(const T *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym) {
     constexpr int rw0 = (removewidth + 1) / 2;
     constexpr int rwp1 = rw0 + 1;
     constexpr int rwm1 = rw0 - 1;
@@ -172,20 +172,31 @@ static void  test_scratches(BYTE *VS_RESTRICT d, int rows, int height, int maxwi
     }
 }
 
-static void  mark_scratches_plane(BYTE *VS_RESTRICT dest_data, ptrdiff_t dest_pitch, ptrdiff_t row_size, int height, BYTE *VS_RESTRICT scratchdata, BYTE mask, BYTE value) {
+template<typename T>
+static void  mark_scratches_c(BYTE *VS_RESTRICT dest_bytes, ptrdiff_t dest_pitch, int row_size, int height, const BYTE *VS_RESTRICT scratchdata, BYTE mask, int value) {
+    T *VS_RESTRICT dest_data = reinterpret_cast<T *>(dest_bytes);
+    dest_pitch /= static_cast<ptrdiff_t>(sizeof(T));
     for (int h = 0; h < height; h++) {
         for (int row = 0; row < row_size; row++) {
             if (scratchdata[row] == mask)
-                dest_data[row] = value;
+                dest_data[row] = static_cast<T>(value);
         }
         dest_data += dest_pitch;
         scratchdata += row_size;
     }
 }
 
-static void remove_scratches_plane(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, BYTE *VS_RESTRICT dest_data, ptrdiff_t dest_pitch,
-    const BYTE *VS_RESTRICT blured_data, ptrdiff_t blured_pitch, int row_size, int height, BYTE *VS_RESTRICT d,
-    int maxwidth, int keep100, int border) {
+// Wide holds pixel * 2 * 65536
+template<typename T, typename Wide>
+static void remove_scratches_c(const BYTE *VS_RESTRICT src_bytes, ptrdiff_t src_pitch, BYTE *VS_RESTRICT dest_bytes, ptrdiff_t dest_pitch,
+    const BYTE *VS_RESTRICT blured_bytes, ptrdiff_t blured_pitch, int row_size, int height, const BYTE *VS_RESTRICT d,
+    int maxwidth, int keep100, int border, int peak) {
+    const T *VS_RESTRICT src_data = reinterpret_cast<const T *>(src_bytes);
+    const T *VS_RESTRICT blured_data = reinterpret_cast<const T *>(blured_bytes);
+    T *VS_RESTRICT dest_data = reinterpret_cast<T *>(dest_bytes);
+    src_pitch /= static_cast<ptrdiff_t>(sizeof(T));
+    blured_pitch /= static_cast<ptrdiff_t>(sizeof(T));
+    dest_pitch /= static_cast<ptrdiff_t>(sizeof(T));
     int rad = maxwidth / 2;  // 3/2=1
     int keep256 = (keep100 * 256) / 100; // to norm 256
     int div2rad2 = (256 * 256) / (2 * rad + 2); // to div by 2*rad+2, replace division by mult and shift
@@ -202,18 +213,18 @@ static void remove_scratches_plane(const BYTE *VS_RESTRICT src_data, ptrdiff_t s
                 for (int i = -rad; i <= rad; i += 1) {          // in scratch
                     int newdata1 = ((keep256 * (src_data[rowc + i] + blured_data[rowc - rad - border - 1] - blured_data[rowc + i])) + (256 - keep256) * src_data[rowc - rad - border - 1]) / 256;
                     int newdata2 = ((keep256 * (src_data[rowc + i] + blured_data[rowc + rad + border + 1] - blured_data[rowc + i])) + (256 - keep256) * src_data[rowc + rad + border + 1]) / 256;
-                    int newdata = ((newdata1 * (rad - i + 1) + newdata2 * (rad + i + 1)) * div2rad2) / (256 * 256); // weighted left and right
-                    dest_data[rowc + i] = std::min(255, std::max(0, newdata));
+                    int newdata = static_cast<int>((static_cast<Wide>(newdata1 * (rad - i + 1) + newdata2 * (rad + i + 1)) * div2rad2) / (256 * 256)); // weighted left and right
+                    dest_data[rowc + i] = static_cast<T>(std::min(peak, std::max(0, newdata)));
                 }
                 for (int i = -rad - border; i < -rad; i += 1) {         // at left border
                     int newdata = src_data[rowc + i] + blured_data[rowc - rad - border - 1] - blured_data[rowc + i];
                     newdata = (keep256 * newdata + (256 - keep256) * src_data[rowc - rad - border - 1]) / 256;
-                    dest_data[rowc + i] = std::min(255, std::max(0, newdata));
+                    dest_data[rowc + i] = static_cast<T>(std::min(peak, std::max(0, newdata)));
                 }
                 for (int i = rad + 1; i <= rad + border; i += 1) {         // at right border
                     int newdata = src_data[rowc + i] + blured_data[rowc + rad + border + 1] - blured_data[rowc + i];
                     newdata = (keep256 * newdata + (256 - keep256) * src_data[rowc + rad + border + 1]) / 256;
-                    dest_data[rowc + i] = std::min(255, std::max(0, newdata));
+                    dest_data[rowc + i] = static_cast<T>(std::min(peak, std::max(0, newdata)));
                 }
                 left = 0;
             }
@@ -226,7 +237,10 @@ static void remove_scratches_plane(const BYTE *VS_RESTRICT src_data, ptrdiff_t s
 
 }
 
-static void get_extrems_c(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int maxwidth) {
+template<typename T>
+static void get_extrems_c(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int maxwidth) {
+    const T *VS_RESTRICT s = reinterpret_cast<const T *>(src_data);
+    src_pitch /= static_cast<ptrdiff_t>(sizeof(T));
     switch (maxwidth) {
     case 1: get_extrems_plane<1>(s, src_pitch, row_size, height, d, mindif, asym); break;
     case 3: get_extrems_plane<3>(s, src_pitch, row_size, height, d, mindif, asym); break;
@@ -241,7 +255,10 @@ static void get_extrems_c(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int ro
     }
 }
 
-static void remove_min_extrems_c(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int removewidth) {
+template<typename T>
+static void remove_min_extrems_c(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int removewidth) {
+    const T *VS_RESTRICT s = reinterpret_cast<const T *>(src_data);
+    src_pitch /= static_cast<ptrdiff_t>(sizeof(T));
     switch (removewidth) {
     case 1: remove_min_extrems_plane<1>(s, src_pitch, row_size, height, d, mindif, asym); break;
     case 3: remove_min_extrems_plane<3>(s, src_pitch, row_size, height, d, mindif, asym); break;
@@ -255,4 +272,9 @@ static void remove_min_extrems_c(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch,
     }
 }
 
-extern const DeScratchKernels kernels_c = { "C", get_extrems_c, remove_min_extrems_c, close_gaps, test_scratches, mark_scratches_plane, remove_scratches_plane };
+extern const DeScratchKernels kernels_c = {
+    "C",
+    { get_extrems_c<uint8_t>, remove_min_extrems_c<uint8_t>, mark_scratches_c<uint8_t>, remove_scratches_c<uint8_t, int> },
+    { get_extrems_c<uint16_t>, remove_min_extrems_c<uint16_t>, mark_scratches_c<uint16_t>, remove_scratches_c<uint16_t, int64_t> },
+    close_gaps, test_scratches
+};

@@ -52,9 +52,10 @@ struct DeScratchShared {
     int buf_pitch;
     int width;
     int height;
+    int bits;
 
     void DeScratch_pass(const BYTE *VS_RESTRICT srcp, ptrdiff_t src_pitch, const BYTE *VS_RESTRICT bluredp, ptrdiff_t blured_pitch,
-        BYTE *VS_RESTRICT destp, ptrdiff_t dest_pitch, int row_sizep, int heightp, int hscale, int mindifp, int asym);
+        BYTE *VS_RESTRICT destp, ptrdiff_t dest_pitch, int row_sizep, int heightp, int hscale, int mindifp);
     ~DeScratchShared() {
         free(scratchdata);
         free(buf);
@@ -111,8 +112,8 @@ DeScratch::DeScratch(PClip _child, int _mindif, int _asym, int _maxgap, int _max
         env->ThrowError("Descratch: keep must be from 0 to 100!");
     if ((border < 0) || (border > 5))
         env->ThrowError("Descratch: border must be from 0 to 5!");
-    if (!vi.IsYV12() && !vi.IsYV16() && !vi.IsYV24())
-        env->ThrowError("Descratch: Video must be YV12, YV16 or YV24!");
+    if (!vi.IsPlanar() || !vi.IsYUV() || vi.IsYUVA() || !(vi.Is420() || vi.Is422() || vi.Is444()) || vi.BitsPerComponent() > 16)
+        env->ThrowError("Descratch: Video must be YUV 4:2:0, 4:2:2 or 4:4:4 with 8 to 16 bits!");
     if (modeY < 0 || modeY>3 || modeU < 0 || modeU>3 || modeV < 0 || modeV>3)
         env->ThrowError("Descratch: modeY, modeU, modeV must be from 0 to 3!");
     if (minwidth > maxwidth)
@@ -122,7 +123,8 @@ DeScratch::DeScratch(PClip _child, int _mindif, int _asym, int _maxgap, int _max
 
     width = vi.width;
     height = vi.height;
-    buf_pitch = width + 16 - width % 16;
+    bits = vi.BitsPerComponent();
+    buf_pitch = (width + 16 - width % 16) * (bits > 8 ? 2 : 1);
 
     // check working window limits
     if (wleft < 0)
@@ -149,29 +151,36 @@ DeScratch::DeScratch(PClip _child, int _mindif, int _asym, int _maxgap, int _max
     AVSValue blur_args[3] = { down_clip,  width, height };
     blured_clip = env->Invoke("BicubicResize", AVSValue(blur_args, 3)).AsClip();
 
-    buf = (BYTE *)malloc(height * buf_pitch);
+    buf = (BYTE *)malloc(static_cast<size_t>(height) * buf_pitch);
     if (!buf)
         env->ThrowError("Descratch: out of memory!");
 }
 
 void DeScratchShared::DeScratch_pass(const BYTE *VS_RESTRICT srcp, ptrdiff_t src_pitch, const BYTE *VS_RESTRICT bluredp, ptrdiff_t blured_pitch,
-    BYTE *VS_RESTRICT destp, ptrdiff_t dest_pitch, int row_sizep, int heightp, int hscale, int mindifp, int asym) {
+    BYTE *VS_RESTRICT destp, ptrdiff_t dest_pitch, int row_sizep, int heightp, int hscale, int mindifp) {
 
     if (row_sizep < maxwidth + 3)
         return;
 
-    kernels->get_extrems(bluredp, blured_pitch, row_sizep, heightp, scratchdata, mindifp, asym, maxwidth);
+    // the thresholds are given on the 8 bit scale, where 255 is no limit
+    const int peak = (1 << bits) - 1;
+    auto scale = [this, peak](int v) { return v >= 255 ? peak : v * (1 << (bits - 8)); };
+    const int asymp = scale(asym);
+    mindifp = mindifp > 0 ? scale(mindifp) : -scale(-mindifp);
+    const PixelKernels &pixel = bits > 8 ? kernels->pixel16 : kernels->pixel8;
+
+    pixel.get_extrems(bluredp, blured_pitch, row_sizep, heightp, scratchdata, mindifp, asymp, maxwidth);
     if (minwidth > 1)
-        kernels->remove_min_extrems(bluredp, blured_pitch, row_sizep, heightp, scratchdata, mindifp, asym, minwidth - 2);
+        pixel.remove_min_extrems(bluredp, blured_pitch, row_sizep, heightp, scratchdata, mindifp, asymp, minwidth - 2);
     kernels->close_gaps(scratchdata, row_sizep, heightp, maxgap / hscale);
     kernels->test_scratches(scratchdata, row_sizep, heightp, maxwidth, minlen / hscale, maxlen / hscale, maxangle);
 
     if (mark) {
-        kernels->mark_scratches(destp, dest_pitch, row_sizep, heightp, scratchdata, SD_GOOD, (mindifp > 0) ? 0 : 255);
-        kernels->mark_scratches(destp, dest_pitch, row_sizep, heightp, scratchdata, SD_REJECT, 127);
+        pixel.mark_scratches(destp, dest_pitch, row_sizep, heightp, scratchdata, SD_GOOD, (mindifp > 0) ? 0 : peak);
+        pixel.mark_scratches(destp, dest_pitch, row_sizep, heightp, scratchdata, SD_REJECT, 127 << (bits - 8));
     } else {
-        kernels->remove_scratches(srcp, src_pitch, destp, dest_pitch, bluredp, blured_pitch,
-            row_sizep, heightp, scratchdata, maxwidth, keep, border);
+        pixel.remove_scratches(srcp, src_pitch, destp, dest_pitch, bluredp, blured_pitch,
+            row_sizep, heightp, scratchdata, maxwidth, keep, border, peak);
     }
 }
 
@@ -187,21 +196,24 @@ PVideoFrame __stdcall DeScratch::GetFrame(int ndest, IScriptEnvironment *env) {
         int dest_pitch = dest->GetPitch(plane);
         const BYTE *srcp = src->GetReadPtr(plane);
         int src_pitch = src->GetPitch(plane);
-        int row_size = src->GetRowSize(plane);
+        int row_bytes = src->GetRowSize(plane);
+        int bytes = bits > 8 ? 2 : 1;
+        int row_size = row_bytes / bytes;
         int heightp = src->GetHeight(plane);
         int wleftp = wleft * row_size / width;
         int wrightp = wright * row_size / width;
+        int offset = wleftp * bytes;
 
         if (mode == MODE_ALL) {
-            env->BitBlt(buf, buf_pitch, srcp, src_pitch, row_size, heightp);
-            DeScratch_pass(srcp + wleftp, src_pitch, bluredp + wleftp, blured_pitch, buf + wleftp, buf_pitch, wrightp - wleftp, heightp, height / heightp, mindif, asym);
-            env->BitBlt(destp, dest_pitch, buf, buf_pitch, row_size, heightp);
-            DeScratch_pass(buf + wleftp, buf_pitch, bluredp + wleftp, blured_pitch, destp + wleftp, dest_pitch, wrightp - wleftp, heightp, (height / heightp), (-mindif), asym);
+            env->BitBlt(buf, buf_pitch, srcp, src_pitch, row_bytes, heightp);
+            DeScratch_pass(srcp + offset, src_pitch, bluredp + offset, blured_pitch, buf + offset, buf_pitch, wrightp - wleftp, heightp, height / heightp, mindif);
+            env->BitBlt(destp, dest_pitch, buf, buf_pitch, row_bytes, heightp);
+            DeScratch_pass(buf + offset, buf_pitch, bluredp + offset, blured_pitch, destp + offset, dest_pitch, wrightp - wleftp, heightp, (height / heightp), (-mindif));
         } else {
-            env->BitBlt(destp, dest_pitch, srcp, src_pitch, row_size, heightp);
+            env->BitBlt(destp, dest_pitch, srcp, src_pitch, row_bytes, heightp);
             if (mode == MODE_LOW || mode == MODE_HIGH) {
                 int sign = (mode == MODE_LOW) ? 1 : -1;
-                DeScratch_pass(srcp + wleftp, src_pitch, bluredp + wleftp, blured_pitch, destp + wleftp, dest_pitch, wrightp - wleftp, heightp, height / heightp, sign * mindif, asym);
+                DeScratch_pass(srcp + offset, src_pitch, bluredp + offset, blured_pitch, destp + offset, dest_pitch, wrightp - wleftp, heightp, height / heightp, sign * mindif);
             }
         }
         };
@@ -271,21 +283,24 @@ static const VSFrame *VS_CC deScratchGetFrame(int n, int activationReason, void 
             ptrdiff_t dest_pitch = vsapi->getStride(dest, plane);
             const BYTE *srcp = vsapi->getReadPtr(src, plane);
             ptrdiff_t src_pitch = vsapi->getStride(src, plane);
+            int bytes = d->bits > 8 ? 2 : 1;
             int row_size = vsapi->getFrameWidth(src, plane);
+            int row_bytes = row_size * bytes;
             int heightp = vsapi->getFrameHeight(src, plane);
             int wleftp = d->wleft * row_size / d->width;
             int wrightp = d->wright * row_size / d->width;
+            int offset = wleftp * bytes;
 
             if (mode == MODE_ALL) {
-                vsh::bitblt(d->buf, d->buf_pitch, srcp, src_pitch, row_size, heightp);
-                d->DeScratch_pass(srcp + wleftp, src_pitch, bluredp + wleftp, blured_pitch, d->buf + wleftp, d->buf_pitch, wrightp - wleftp, heightp, d->height / heightp, mindif, d->asym);
-                vsh::bitblt(destp, dest_pitch, d->buf, d->buf_pitch, row_size, heightp);
-                d->DeScratch_pass(d->buf + wleftp, d->buf_pitch, bluredp + wleftp, blured_pitch, destp + wleftp, dest_pitch, wrightp - wleftp, heightp, (d->height / heightp), (-mindif), d->asym);
+                vsh::bitblt(d->buf, d->buf_pitch, srcp, src_pitch, row_bytes, heightp);
+                d->DeScratch_pass(srcp + offset, src_pitch, bluredp + offset, blured_pitch, d->buf + offset, d->buf_pitch, wrightp - wleftp, heightp, d->height / heightp, mindif);
+                vsh::bitblt(destp, dest_pitch, d->buf, d->buf_pitch, row_bytes, heightp);
+                d->DeScratch_pass(d->buf + offset, d->buf_pitch, bluredp + offset, blured_pitch, destp + offset, dest_pitch, wrightp - wleftp, heightp, (d->height / heightp), (-mindif));
             } else {
-                vsh::bitblt(destp, dest_pitch, srcp, src_pitch, row_size, heightp);
+                vsh::bitblt(destp, dest_pitch, srcp, src_pitch, row_bytes, heightp);
                 if (mode == MODE_LOW || mode == MODE_HIGH) {
                     int sign = (mode == MODE_LOW) ? 1 : -1;
-                    d->DeScratch_pass(srcp + wleftp, src_pitch, bluredp + wleftp, blured_pitch, destp + wleftp, dest_pitch, wrightp - wleftp, heightp, d->height / heightp, sign * mindif, d->asym);
+                    d->DeScratch_pass(srcp + offset, src_pitch, bluredp + offset, blured_pitch, destp + offset, dest_pitch, wrightp - wleftp, heightp, d->height / heightp, sign * mindif);
                 }
             }
             };
@@ -402,13 +417,14 @@ static void VS_CC deScratchCreate(const VSMap *in, VSMap *out, void *userData, V
     if (!vsh::isConstantVideoFormat(vi))
         RETERROR("Descratch: Video must be constant format!");
 
-    uint32_t fid = vsapi->queryVideoFormatID(vi->format.colorFamily, vi->format.sampleType, vi->format.bitsPerSample, vi->format.subSamplingW, vi->format.subSamplingH, core);
-    if (fid != pfYUV420P8 && fid != pfYUV422P8 && fid != pfYUV444P8)
-        RETERROR("Descratch: Video must be YV12, YV16 or YV24!");
+    const VSVideoFormat &f = vi->format;
+    if (f.colorFamily != cfYUV || f.sampleType != stInteger || f.bitsPerSample > 16 || f.subSamplingW > 1 || f.subSamplingH > f.subSamplingW)
+        RETERROR("Descratch: Video must be YUV 4:2:0, 4:2:2 or 4:4:4 with 8 to 16 bits!");
 
     d->width = vi->width;
     d->height = vi->height;
-    d->buf_pitch = d->width + 16 - d->width % 16;
+    d->bits = f.bitsPerSample;
+    d->buf_pitch = (d->width + 16 - d->width % 16) * f.bytesPerSample;
 
     // check working window limits
     if (d->wleft < 0)
@@ -462,7 +478,7 @@ static void VS_CC deScratchCreate(const VSMap *in, VSMap *out, void *userData, V
     vsapi->freeMap(result);
 
     d->scratchdata = (BYTE *)malloc(vi->height * vi->width + SCRATCHDATA_PADDING);
-    d->buf = (BYTE *)malloc(d->height * d->buf_pitch);
+    d->buf = (BYTE *)malloc(static_cast<size_t>(d->height) * d->buf_pitch);
     if (!d->scratchdata || !d->buf)
         RETERROR("Descratch: out of memory!");
 

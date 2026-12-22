@@ -4,6 +4,8 @@
 //
 // V provides: size, type, load, store, zero, set1, subs (unsigned saturating), min, or_, and_, andnot (~a & b), eq,
 // select (mask, a, b), any (any bit set), sharp (compares sums of bytes), find (first set byte of a mask, or size).
+// The names ending in 16 do the same on 16 bit lanes. pack_mask joins two 16 bit masks to one byte mask,
+// widen_lo and widen_hi split a byte mask into two 16 bit ones; all three keep the order of the pixels.
 #include "kernels.h"
 
 namespace {
@@ -14,9 +16,36 @@ inline int absi(int a) {
     return a < 0 ? -a : a;
 }
 
-inline int clamp_u8(int a) {
-    return a < 0 ? 0 : (a > 255 ? 255 : a);
+inline int clamp_int(int a, int peak) {
+    return a < 0 ? 0 : (a > peak ? peak : a);
 }
+
+template<typename T>
+struct Lanes;
+
+template<>
+struct Lanes<uint8_t> {
+    typedef int Wide;       // holds pixel * 2 * 65536
+    static constexpr int peak = 255;
+    static Vec set1(int a) { return V::set1(a); }
+    static Vec subs(Vec a, Vec b) { return V::subs(a, b); }
+    static Vec min(Vec a, Vec b) { return V::min(a, b); }
+    static Vec eq(Vec a, Vec b) { return V::eq(a, b); }
+    template<bool less>
+    static Vec sharp(Vec a, Vec b, Vec c, Vec d, Vec e, Vec f) { return V::template sharp<less>(a, b, c, d, e, f); }
+};
+
+template<>
+struct Lanes<uint16_t> {
+    typedef int64_t Wide;
+    static constexpr int peak = 65535;
+    static Vec set1(int a) { return V::set1_16(a); }
+    static Vec subs(Vec a, Vec b) { return V::subs16(a, b); }
+    static Vec min(Vec a, Vec b) { return V::min16(a, b); }
+    static Vec eq(Vec a, Vec b) { return V::eq16(a, b); }
+    template<bool less>
+    static Vec sharp(Vec a, Vec b, Vec c, Vec d, Vec e, Vec f) { return V::template sharp16<less>(a, b, c, d, e, f); }
+};
 
 // first position in [pos, limit) with this value, else limit; may read up to one vector past limit
 inline int find_value(const BYTE *d, int pos, int limit, Vec value) {
@@ -29,33 +58,51 @@ inline int find_value(const BYTE *d, int pos, int limit, Vec value) {
 }
 
 // Extremum test at distance r. white swaps the direction of all differences.
-template<bool white>
-inline bool is_extrem(const BYTE *s, int r, int mindif, int asym) {
+template<bool white, typename T>
+inline bool is_extrem(const T *s, int r, int mindif, int asym) {
     int sign = white ? -1 : 1;
     return sign * (s[-r] - s[0]) > mindif && sign * (s[r] - s[0]) > mindif
         && absi(s[-r - 1] - s[r + 1]) <= asym
         && sign * (2 * (s[-r] + s[r]) - (s[-r + 1] + s[r - 1] + s[-r - 1] + s[r + 1])) > 0;
 }
 
-// Same for V::size pixels. Returns false, with mask unset, if there is no extremum among them.
-template<bool white>
-inline bool extrem_mask(const BYTE *s, int r, Vec mindif, Vec asym, Vec &mask) {
+// Same for one vector of pixels. Returns false, with mask unset, if there is no extremum among them.
+template<bool white, typename T>
+inline bool extrem_lanes(const T *s, int r, Vec mindif, Vec asym, Vec &mask) {
+    typedef Lanes<T> L;
     Vec c = V::load(s), l = V::load(s - r), rr = V::load(s + r);
-    Vec dl = white ? V::subs(c, l) : V::subs(l, c);
-    Vec dr = white ? V::subs(c, rr) : V::subs(rr, c);
-    Vec far_enough = V::subs(V::min(dl, dr), mindif); // nonzero where both differences exceed mindif
+    Vec dl = white ? L::subs(c, l) : L::subs(l, c);
+    Vec dr = white ? L::subs(c, rr) : L::subs(rr, c);
+    Vec far_enough = L::subs(L::min(dl, dr), mindif); // nonzero where both differences exceed mindif
     Vec lo = V::load(s - r - 1), ro = V::load(s + r + 1);
-    Vec too_asym = V::subs(V::or_(V::subs(lo, ro), V::subs(ro, lo)), asym);
-    Vec m = V::andnot(V::eq(far_enough, V::zero()), V::eq(too_asym, V::zero()));
+    Vec too_asym = L::subs(V::or_(L::subs(lo, ro), L::subs(ro, lo)), asym);
+    Vec m = V::andnot(L::eq(far_enough, V::zero()), L::eq(too_asym, V::zero()));
     if (!V::any(m))
         return false;
-    mask = V::and_(m, V::template sharp<white>(l, rr, V::load(s - r + 1), V::load(s + r - 1), lo, ro));
+    mask = V::and_(m, L::template sharp<white>(l, rr, V::load(s - r + 1), V::load(s + r - 1), lo, ro));
     return true;
 }
 
+// V::size pixels to a byte mask
 template<bool white>
-void get_extrems_t(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int r) {
-    const Vec vmindif = V::set1(clamp_u8(mindif)), vasym = V::set1(clamp_u8(asym)), extrem = V::set1(SD_EXTREM);
+inline bool extrem_mask(const uint8_t *s, int r, Vec mindif, Vec asym, Vec &mask) {
+    return extrem_lanes<white>(s, r, mindif, asym, mask);
+}
+
+template<bool white>
+inline bool extrem_mask(const uint16_t *s, int r, Vec mindif, Vec asym, Vec &mask) {
+    Vec m0 = V::zero(), m1 = V::zero();
+    bool any0 = extrem_lanes<white>(s, r, mindif, asym, m0);
+    bool any1 = extrem_lanes<white>(s + V::size / 2, r, mindif, asym, m1);
+    if (!any0 && !any1)
+        return false;
+    mask = V::pack_mask(m0, m1);
+    return true;
+}
+
+template<bool white, typename T>
+void get_extrems_t(const T *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int r) {
+    const Vec vmindif = Lanes<T>::set1(clamp_int(mindif, Lanes<T>::peak)), vasym = Lanes<T>::set1(clamp_int(asym, Lanes<T>::peak)), extrem = V::set1(SD_EXTREM);
     const int start = r + 1, end = row_size - r - 1;
 
     for (int h = 0; h < height; h++) {
@@ -79,9 +126,9 @@ void get_extrems_t(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size,
     }
 }
 
-template<bool white>
-void remove_min_extrems_t(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int r) {
-    const Vec vmindif = V::set1(clamp_u8(mindif)), vasym = V::set1(clamp_u8(asym));
+template<bool white, typename T>
+void remove_min_extrems_t(const T *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int r) {
+    const Vec vmindif = Lanes<T>::set1(clamp_int(mindif, Lanes<T>::peak)), vasym = Lanes<T>::set1(clamp_int(asym, Lanes<T>::peak));
     const int start = r + 1, end = row_size - r - 1;
 
     for (int h = 0; h < height; h++) {
@@ -104,14 +151,20 @@ void remove_min_extrems_t(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int ro
     }
 }
 
-void get_extrems(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int maxwidth) {
+template<typename T>
+void get_extrems(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int maxwidth) {
+    const T *VS_RESTRICT s = reinterpret_cast<const T *>(src_data);
+    src_pitch /= static_cast<ptrdiff_t>(sizeof(T));
     if (mindif > 0)
         get_extrems_t<false>(s, src_pitch, row_size, height, d, mindif, asym, (maxwidth + 1) / 2);
     else
         get_extrems_t<true>(s, src_pitch, row_size, height, d, -mindif, asym, (maxwidth + 1) / 2);
 }
 
-void remove_min_extrems(const BYTE *VS_RESTRICT s, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int removewidth) {
+template<typename T>
+void remove_min_extrems(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, int row_size, int height, BYTE *VS_RESTRICT d, int mindif, int asym, int removewidth) {
+    const T *VS_RESTRICT s = reinterpret_cast<const T *>(src_data);
+    src_pitch /= static_cast<ptrdiff_t>(sizeof(T));
     if (mindif > 0)
         remove_min_extrems_t<false>(s, src_pitch, row_size, height, d, mindif, asym, (removewidth + 1) / 2);
     else
@@ -198,27 +251,48 @@ void test_scratches(BYTE *VS_RESTRICT d, int rows, int height, int maxwidth, int
     }
 }
 
-void mark_scratches(BYTE *VS_RESTRICT dest_data, ptrdiff_t dest_pitch, ptrdiff_t row_size, int height, BYTE *VS_RESTRICT scratchdata, BYTE mask, BYTE value) {
-    const Vec vmask = V::set1(mask), vvalue = V::set1(value);
+inline void mark_pixels(uint8_t *p, Vec m, Vec value) {
+    V::store(p, V::select(m, value, V::load(p)));
+}
+
+inline void mark_pixels(uint16_t *p, Vec m, Vec value) {
+    V::store(p, V::select(V::widen_lo(m), value, V::load(p)));
+    p += V::size / 2;
+    V::store(p, V::select(V::widen_hi(m), value, V::load(p)));
+}
+
+template<typename T>
+void mark_scratches(BYTE *VS_RESTRICT dest_bytes, ptrdiff_t dest_pitch, int row_size, int height, const BYTE *VS_RESTRICT d, BYTE mask, int value) {
+    T *VS_RESTRICT dest_data = reinterpret_cast<T *>(dest_bytes);
+    dest_pitch /= static_cast<ptrdiff_t>(sizeof(T));
+    const Vec vmask = V::set1(mask), vvalue = Lanes<T>::set1(value);
     for (int h = 0; h < height; h++) {
-        ptrdiff_t x = 0;
+        int x = 0;
         for (; x <= row_size - V::size; x += V::size) {
-            Vec m = V::eq(V::load(scratchdata + x), vmask);
+            Vec m = V::eq(V::load(d + x), vmask);
             if (V::any(m))
-                V::store(dest_data + x, V::select(m, vvalue, V::load(dest_data + x)));
+                mark_pixels(dest_data + x, m, vvalue);
         }
         for (; x < row_size; x++) {
-            if (scratchdata[x] == mask)
-                dest_data[x] = value;
+            if (d[x] == mask)
+                dest_data[x] = static_cast<T>(value);
         }
         dest_data += dest_pitch;
-        scratchdata += row_size;
+        d += row_size;
     }
 }
 
-void remove_scratches(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, BYTE *VS_RESTRICT dest_data, ptrdiff_t dest_pitch,
-    const BYTE *VS_RESTRICT blured_data, ptrdiff_t blured_pitch, int row_size, int height, BYTE *VS_RESTRICT d,
-    int maxwidth, int keep100, int border) {
+template<typename T>
+void remove_scratches(const BYTE *VS_RESTRICT src_bytes, ptrdiff_t src_pitch, BYTE *VS_RESTRICT dest_bytes, ptrdiff_t dest_pitch,
+    const BYTE *VS_RESTRICT blured_bytes, ptrdiff_t blured_pitch, int row_size, int height, const BYTE *VS_RESTRICT d,
+    int maxwidth, int keep100, int border, int peak) {
+    typedef typename Lanes<T>::Wide Wide;
+    const T *VS_RESTRICT src_data = reinterpret_cast<const T *>(src_bytes);
+    const T *VS_RESTRICT blured_data = reinterpret_cast<const T *>(blured_bytes);
+    T *VS_RESTRICT dest_data = reinterpret_cast<T *>(dest_bytes);
+    src_pitch /= static_cast<ptrdiff_t>(sizeof(T));
+    blured_pitch /= static_cast<ptrdiff_t>(sizeof(T));
+    dest_pitch /= static_cast<ptrdiff_t>(sizeof(T));
     const int rad = maxwidth / 2;
     const int keep256 = (keep100 * 256) / 100;
     const int div2rad2 = (256 * 256) / (2 * rad + 2);
@@ -236,9 +310,9 @@ void remove_scratches(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, BYT
             if (left == start && d[left - 1] == SD_GOOD)
                 continue;       // started in the margin
             const int rowc = (left + x) / 2;
-            const BYTE *VS_RESTRICT s = src_data + rowc;
-            const BYTE *VS_RESTRICT b = blured_data + rowc;
-            BYTE *VS_RESTRICT out = dest_data + rowc;
+            const T *VS_RESTRICT s = src_data + rowc;
+            const T *VS_RESTRICT b = blured_data + rowc;
+            T *VS_RESTRICT out = dest_data + rowc;
             const int left_b = b[-reach], right_b = b[reach];
             const int left_s = (256 - keep256) * s[-reach], right_s = (256 - keep256) * s[reach];
 
@@ -246,12 +320,13 @@ void remove_scratches(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, BYT
                 int detail = s[i] - b[i];
                 int newdata1 = (keep256 * (detail + left_b) + left_s) / 256;
                 int newdata2 = (keep256 * (detail + right_b) + right_s) / 256;
-                out[i] = static_cast<BYTE>(clamp_u8(((newdata1 * (rad - i + 1) + newdata2 * (rad + i + 1)) * div2rad2) / (256 * 256)));
+                Wide sum = newdata1 * (rad - i + 1) + newdata2 * (rad + i + 1);
+                out[i] = static_cast<T>(clamp_int(static_cast<int>(sum * div2rad2 / (256 * 256)), peak));
             }
             for (int i = -rad - border; i < -rad; i++)
-                out[i] = static_cast<BYTE>(clamp_u8((keep256 * (s[i] - b[i] + left_b) + left_s) / 256));
+                out[i] = static_cast<T>(clamp_int((keep256 * (s[i] - b[i] + left_b) + left_s) / 256, peak));
             for (int i = rad + 1; i <= rad + border; i++)
-                out[i] = static_cast<BYTE>(clamp_u8((keep256 * (s[i] - b[i] + right_b) + right_s) / 256));
+                out[i] = static_cast<T>(clamp_int((keep256 * (s[i] - b[i] + right_b) + right_s) / 256, peak));
         }
         src_data += src_pitch;
         dest_data += dest_pitch;
@@ -264,4 +339,9 @@ void remove_scratches(const BYTE *VS_RESTRICT src_data, ptrdiff_t src_pitch, BYT
 
 #define DESCRATCH_KERNEL_TABLE(variable, name) \
     extern const DeScratchKernels variable; \
-    constexpr DeScratchKernels variable = { name, get_extrems, remove_min_extrems, close_gaps, test_scratches, mark_scratches, remove_scratches };
+    constexpr DeScratchKernels variable = { \
+        name, \
+        { get_extrems<uint8_t>, remove_min_extrems<uint8_t>, mark_scratches<uint8_t>, remove_scratches<uint8_t> }, \
+        { get_extrems<uint16_t>, remove_min_extrems<uint16_t>, mark_scratches<uint16_t>, remove_scratches<uint16_t> }, \
+        close_gaps, test_scratches \
+    };

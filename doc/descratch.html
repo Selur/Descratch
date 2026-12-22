@@ -68,6 +68,7 @@ int modey, int modeu, int modev, int mindifuv, bool mark, int minwidth, int left
 <var>maxgap</var>, <var>maxwidth</var>, <var>minwidth</var>, <var>minlen</var>, <var>blurlen</var>, 
 <var>border</var>,  <var>left</var>, <var>right</var> 
 should be given in pixels.</p>
+<p><var>mindif</var>, <var>mindifUV</var> and <var>asym</var> are given on the 8 bit scale for every bit depth.</p>
 <p>You MUST tune parameters for your video.<br> 
 Use AviSynth commands <code>Greyscale(), UtoY(), VtoY()</code>, and <var>mark</var> parameter for debug and tuning.</p>
 <h3>
@@ -157,6 +158,6 @@ Please donate for support.</p>
   <li>Version 2.0, October 25, 2023 -  added YV16, YV24 and VapourSynth support</li>
 </ul>
 <h3>Current version limitations:</h3>
-<p>The plugin works in YV12, YV16 and YV24.</p>
+<p>The plugin works in YUV 4:2:0, 4:2:2 and 4:4:4 with 8 to 16 bits per component.</p>
 </body>
 </html>
